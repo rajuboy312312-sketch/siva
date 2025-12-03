@@ -1,0 +1,132 @@
+#include <bits/stdc++.h>
+#include <shared_mutex>
+#include <thread>
+#include <atomic>
+#include <random>
+#include <chrono>
+
+using namespace std;
+using namespace std::chrono;
+
+// ========================================================================
+//              Concurrent Key-Value Store (Single File)
+// ========================================================================
+
+class ConcurrentKVStore {
+private:
+    unordered_map<string, string> store;
+    mutable shared_mutex rwlock;
+
+public:
+    void put(const string& key, const string& value) {
+        unique_lock lock(rwlock);   // writer lock
+        store[key] = value;
+    }
+
+    string get(const string& key) const {
+        shared_lock lock(rwlock);   // reader lock
+        auto it = store.find(key);
+        return (it == store.end()) ? "" : it->second;
+    }
+
+    void removeKey(const string& key) {
+        unique_lock lock(rwlock);   // writer lock
+        store.erase(key);
+    }
+
+    unordered_map<string, string> snapshot() const {
+        shared_lock lock(rwlock);
+        return store;
+    }
+};
+
+// ========================================================================
+//                              Stress Test
+// ========================================================================
+
+struct Stats {
+    atomic<uint64_t> reads{0};
+    atomic<uint64_t> writes{0};
+    atomic<uint64_t> deletes{0};
+    atomic<uint64_t> mismatches{0};
+};
+
+void runStressTest() {
+    const int THREADS = 100;
+    const int KEYSPACE = 200;
+    const int DURATION = 10;  // seconds
+
+    vector<string> keys;
+    for (int i = 0; i < KEYSPACE; i++)
+        keys.push_back("key_" + to_string(i));
+
+    ConcurrentKVStore kv;
+    Stats stats;
+    atomic<bool> stop = false;
+    atomic<uint64_t> writeCounter = 1;
+    atomic<bool> startFlag = false;
+
+    auto worker = [&](int id) {
+        mt19937_64 rng(steady_clock::now().time_since_epoch().count() ^ id);
+        uniform_real_distribution<double> prob(0.0, 1.0);
+        uniform_int_distribution<int> keyPick(0, KEYSPACE - 1);
+
+        while (!startFlag.load()) {}  // sync start
+
+        while (!stop.load()) {
+            double p = prob(rng);
+            string key = keys[keyPick(rng)];
+
+            if (p < 0.80) {
+                string v = kv.get(key);
+                stats.reads++;
+
+                if (!v.empty() && v[0] != 'v')
+                    stats.mismatches++;
+
+            } else if (p < 0.95) {
+                uint64_t id = writeCounter++;
+                kv.put(key, "v" + to_string(id));
+                stats.writes++;
+
+            } else {
+                kv.removeKey(key);
+                stats.deletes++;
+            }
+        }
+    };
+
+    vector<thread> pool;
+    for (int i = 0; i < THREADS; i++)
+        pool.emplace_back(worker, i);
+
+    auto begin = steady_clock::now();
+    startFlag.store(true);
+
+    this_thread::sleep_for(seconds(DURATION));
+    stop.store(true);
+
+    for (auto& t : pool) t.join();
+
+    auto end = steady_clock::now();
+    double secs = duration_cast<duration<double>>(end - begin).count();
+
+    cout << "\n===== Stress Test Results =====\n";
+    cout << "Time: " << secs << " seconds\n";
+    cout << "Reads: " << stats.reads.load() << "\n";
+    cout << "Writes: " << stats.writes.load() << "\n";
+    cout << "Deletes: " << stats.deletes.load() << "\n";
+    cout << "Mismatches: " << stats.mismatches.load() << "\n";
+    cout << "Total Ops/sec: "
+         << (stats.reads + stats.writes + stats.deletes) / secs << "\n";
+}
+
+// ========================================================================
+//                                 MAIN
+// ========================================================================
+
+int main() {
+    cout << "Concurrent KV Store Test Started...\n";
+    runStressTest();
+    return 0;
+}
